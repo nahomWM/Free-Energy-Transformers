@@ -1,0 +1,10 @@
+build/
+checkpoints/
+logs/
+data/encoded/
+data/tokenizer.bin
+paper/
+*.o
+*.bin
+.~lock.*
+.DS_Store
