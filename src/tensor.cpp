@@ -262,3 +262,135 @@ Tensor matmul_3d_2d_no_trans(const Tensor& A, const Tensor& W) {
     int B = A.shape[0], S = A.shape[1], O = A.shape[2];
     int I = W.shape[1];
     assert(W.shape[0] == O);
+    int M = B * S;
+    Tensor C({B, S, I}, 0.0f);
+
+    constexpr int BM = 32;
+    constexpr int BI = 64;
+
+    #pragma omp parallel for collapse(2) schedule(static) if(M * I > 1024)
+    for (int m0 = 0; m0 < M; m0 += BM) {
+        for (int i0 = 0; i0 < I; i0 += BI) {
+            int m_end = std::min(m0 + BM, M);
+            int i_end = std::min(i0 + BI, I);
+            for (int m = m0; m < m_end; ++m) {
+                float* c_row = &C.data[m * I];
+                const float* a_row = &A.data[m * O];
+                for (int o = 0; o < O; ++o) {
+                    float a_mo = a_row[o];
+                    const float* w_row = &W.data[o * I];
+                    #pragma omp simd
+                    for (int i = i0; i < i_end; ++i) {
+                        c_row[i] += a_mo * w_row[i];
+                    }
+                }
+            }
+        }
+    }
+    return C;
+}
+
+Tensor linear_forward(const Tensor& x, const Tensor& W, const Tensor& b, bool has_bias) {
+    Tensor out = matmul_3d_2d(x, W);
+    if (has_bias) {
+        int B = out.shape[0], S = out.shape[1], O = out.shape[2];
+        int M = B * S;
+        #pragma omp parallel for schedule(static) if(M * O > 4096)
+        for (int m = 0; m < M; ++m) {
+            float* row = &out.data[m * O];
+            for (int o = 0; o < O; ++o) {
+                row[o] += b.data[o];
+            }
+        }
+    }
+    return out;
+}
+
+Tensor gelu(const Tensor& x) {
+    Tensor out(x.shape);
+    const float kSqrt2OverPi = 0.7978845608f;
+    const float kCoeff = 0.044715f;
+    const size_t n = x.data.size();
+    #pragma omp parallel for schedule(static) if(n > 4096)
+    for (size_t i = 0; i < n; ++i) {
+        float v = x.data[i];
+        float inner = kSqrt2OverPi * (v + kCoeff * v * v * v);
+        out.data[i] = 0.5f * v * (1.0f + std::tanh(inner));
+    }
+    return out;
+}
+
+Tensor softmax_last(const Tensor& x) {
+    Tensor out(x.shape);
+    int D = x.shape.back();
+    int M = static_cast<int>(x.numel() / D);
+    #pragma omp parallel for schedule(static) if(M > 64)
+    for (int m = 0; m < M; ++m) {
+        const float* in_row = &x.data[m * D];
+        float* out_row = &out.data[m * D];
+        float max_v = -std::numeric_limits<float>::infinity();
+        for (int d = 0; d < D; ++d) max_v = std::max(max_v, in_row[d]);
+        float sum_exp = 0.0f;
+        for (int d = 0; d < D; ++d) {
+            float e = std::exp(in_row[d] - max_v);
+            out_row[d] = e;
+            sum_exp += e;
+        }
+        float inv = 1.0f / (sum_exp + 1e-12f);
+        for (int d = 0; d < D; ++d) out_row[d] *= inv;
+    }
+    return out;
+}
+
+Tensor log_softmax_last(const Tensor& x) {
+    Tensor out(x.shape);
+    int D = x.shape.back();
+    int M = static_cast<int>(x.numel() / D);
+    #pragma omp parallel for schedule(static) if(M > 64)
+    for (int m = 0; m < M; ++m) {
+        const float* in_row = &x.data[m * D];
+        float* out_row = &out.data[m * D];
+        float max_v = -std::numeric_limits<float>::infinity();
+        for (int d = 0; d < D; ++d) max_v = std::max(max_v, in_row[d]);
+        float sum_exp = 0.0f;
+        for (int d = 0; d < D; ++d) sum_exp += std::exp(in_row[d] - max_v);
+        float log_sum = max_v + std::log(sum_exp + 1e-12f);
+        for (int d = 0; d < D; ++d) out_row[d] = in_row[d] - log_sum;
+    }
+    return out;
+}
+
+Tensor rms_norm(const Tensor& x, const Tensor& weight, float eps) {
+    Tensor out(x.shape);
+    int D = x.shape.back();
+    int M = static_cast<int>(x.numel() / D);
+    #pragma omp parallel for schedule(static) if(M > 64)
+    for (int m = 0; m < M; ++m) {
+        const float* in_row = &x.data[m * D];
+        float* out_row = &out.data[m * D];
+        float sq_sum = 0.0f;
+        for (int d = 0; d < D; ++d) sq_sum += in_row[d] * in_row[d];
+        float inv_rms = 1.0f / std::sqrt(sq_sum / static_cast<float>(D) + eps);
+        for (int d = 0; d < D; ++d) {
+            out_row[d] = in_row[d] * inv_rms * weight.data[d];
+        }
+    }
+    return out;
+}
+
+Tensor l2_normalize_rows(const Tensor& x, float eps) {
+    assert(x.ndim() == 2);
+    Tensor out(x.shape);
+    int R = x.shape[0], C = x.shape[1];
+    #pragma omp parallel for schedule(static) if(R > 64)
+    for (int r = 0; r < R; ++r) {
+        const float* in_row = &x.data[r * C];
+        float* out_row = &out.data[r * C];
+        float sq = 0.0f;
+        for (int c = 0; c < C; ++c) sq += in_row[c] * in_row[c];
+        float inv_norm = 1.0f / std::max(std::sqrt(sq), eps);
+        for (int c = 0; c < C; ++c) out_row[c] = in_row[c] * inv_norm;
+    }
+    return out;
+}
+
