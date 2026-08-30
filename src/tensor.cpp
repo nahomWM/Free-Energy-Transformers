@@ -394,3 +394,135 @@ Tensor l2_normalize_rows(const Tensor& x, float eps) {
     return out;
 }
 
+Tensor causal_scaled_dot_product_attention(const Tensor& Q, const Tensor& K, const Tensor& V) {
+    // Q: [B, H, S, D], K: [B, H, KV_S, D], V: [B, H, KV_S, D]
+    int B = Q.shape[0], H = Q.shape[1], S = Q.shape[2], D = Q.shape[3];
+    int KV_S = K.shape[2];
+    float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    Tensor out({B, H, S, D}, 0.0f);
+
+    #pragma omp parallel for collapse(3) schedule(static) if(B * H * S > 32)
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            for (int s = 0; s < S; ++s) {
+                const float* q_ptr = &Q.data[((b * H + h) * S + s) * D];
+                const float* k_base = &K.data[((b * H + h) * KV_S) * D];
+                const float* v_base = &V.data[((b * H + h) * KV_S) * D];
+                float* out_ptr = &out.data[((b * H + h) * S + s) * D];
+
+                int max_k = std::min(KV_S - 1, (KV_S - S) + s);
+                std::vector<float> scores(max_k + 1);
+                float max_score = -std::numeric_limits<float>::infinity();
+
+                for (int k = 0; k <= max_k; ++k) {
+                    const float* k_ptr = k_base + k * D;
+                    float dot = 0.0f;
+                    for (int d = 0; d < D; ++d) dot += q_ptr[d] * k_ptr[d];
+                    float sc = dot * scale;
+                    scores[k] = sc;
+                    max_score = std::max(max_score, sc);
+                }
+
+                float sum_exp = 0.0f;
+                for (int k = 0; k <= max_k; ++k) {
+                    scores[k] = std::exp(scores[k] - max_score);
+                    sum_exp += scores[k];
+                }
+                float inv = 1.0f / (sum_exp + 1e-12f);
+                for (int k = 0; k <= max_k; ++k) {
+                    float w = scores[k] * inv;
+                    const float* v_ptr = v_base + k * D;
+                    for (int d = 0; d < D; ++d) {
+                        out_ptr[d] += w * v_ptr[d];
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+Tensor transpose_12_4d(const Tensor& x) {
+    int B = x.shape[0], A = x.shape[1], C = x.shape[2], D = x.shape[3];
+    Tensor out({B, C, A, D});
+    for (int b = 0; b < B; ++b) {
+        for (int a = 0; a < A; ++a) {
+            for (int c = 0; c < C; ++c) {
+                const float* src = &x.data[((b * A + a) * C + c) * D];
+                float* dst = &out.data[((b * C + c) * A + a) * D];
+                std::copy(src, src + D, dst);
+            }
+        }
+    }
+    return out;
+}
+
+Tensor concat_seq_3d(const Tensor& a, const Tensor& b) {
+    int B = a.shape[0], S1 = a.shape[1], S2 = b.shape[1], D = a.shape[2];
+    Tensor out({B, S1 + S2, D});
+    for (int batch = 0; batch < B; ++batch) {
+        const float* src1 = &a.data[batch * S1 * D];
+        const float* src2 = &b.data[batch * S2 * D];
+        float* dst = &out.data[batch * (S1 + S2) * D];
+        std::copy(src1, src1 + S1 * D, dst);
+        std::copy(src2, src2 + S2 * D, dst + S1 * D);
+    }
+    return out;
+}
+
+Tensor slice_seq_tail_4d(const Tensor& x, int tail_len) {
+    int B = x.shape[0], H = x.shape[1], S = x.shape[2], D = x.shape[3];
+    int start = S - tail_len;
+    Tensor out({B, H, tail_len, D});
+    for (int b = 0; b < B; ++b) {
+        for (int h = 0; h < H; ++h) {
+            const float* src = &x.data[((b * H + h) * S + start) * D];
+            float* dst = &out.data[((b * H + h) * tail_len) * D];
+            std::copy(src, src + tail_len * D, dst);
+        }
+    }
+    return out;
+}
+
+Tensor ids_to_one_hot(const std::vector<int>& ids, int B, int S, int vocab_size) {
+    Tensor out({B, S, vocab_size}, 0.0f);
+    for (int i = 0; i < B * S; ++i) {
+        int id = std::clamp(ids[i], 0, vocab_size - 1);
+        out.data[i * vocab_size + id] = 1.0f;
+    }
+    return out;
+}
+
+float cross_entropy_loss(const Tensor& logits, const std::vector<int>& targets, int ignore_index) {
+    int V = logits.shape.back();
+    int M = static_cast<int>(logits.numel() / V);
+    Tensor log_probs = log_softmax_last(logits);
+    double loss_sum = 0.0;
+    int valid_count = 0;
+    for (int m = 0; m < M; ++m) {
+        int t = targets[m];
+        if (t == ignore_index) continue;
+        t = std::clamp(t, 0, V - 1);
+        loss_sum -= static_cast<double>(log_probs.data[m * V + t]);
+        ++valid_count;
+    }
+    return valid_count > 0 ? static_cast<float>(loss_sum / valid_count) : 0.0f;
+}
+
+float kl_divergence_batchmean(const Tensor& mu, const Tensor& target) {
+    Tensor lp = log_softmax_last(mu);
+    int B = mu.shape[0];
+    double kl = 0.0;
+    const size_t n = mu.data.size();
+    for (size_t i = 0; i < n; ++i) {
+        float t = target.data[i];
+        if (t > 1e-12f) {
+            kl += static_cast<double>(t) * (std::log(static_cast<double>(t)) - static_cast<double>(lp.data[i]));
+        }
+    }
+    float res = B > 0 ? static_cast<float>(kl / B) : 0.0f;
+    return std::clamp(res, 0.0f, 100.0f);
+}
+
+} // namespace fet
+
