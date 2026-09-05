@@ -1,0 +1,23 @@
+FREE-ENERGY OPTIMIZATION RESULTS
+================================
+Best combined score: 4.2202
+
+vocab_size: 1024
+block_size: 208
+lr: 0.0003223786832283688
+peak_learning_rate: 0.003223786832283688
+warmup_steps: 369
+n_embed: 160
+dropout: 0.4546369920173881
+T: 2
+update_bias: False
+num_heads: 10
+n_blocks: 3
+batch_size: 8
+num_epochs: 5
+internal_energy_fn_name: fe_quad
+output_energy_fn_name: fe_quad
+combined_internal_weight: 0.5094684344308807
+combined_output_weight: 0.49053156556911925
+alpha: 0.5
+
