@@ -30,3 +30,30 @@ void LateralCoupling::update_weights(const Tensor& x) {
     for (int h = 0; h < H; ++h) {
         for (int v = 0; v < H; ++v) {
             float acc = 0.0f;
+            for (int m = 0; m < M; ++m) {
+                acc += x.data[m * H + h] * x.data[m * H + v];
+            }
+            anti_hebbian.data[h * H + v] = -acc;
+        }
+    }
+
+    W_lateral.add_scaled_(anti_hebbian, local_lr);
+    W_lateral = l2_normalize_rows(W_lateral);
+}
+
+void LateralCoupling::save(std::ofstream& os) const {
+    os.write(reinterpret_cast<const char*>(&size), sizeof(size));
+    os.write(reinterpret_cast<const char*>(&local_lr), sizeof(local_lr));
+    W_lateral.save(os);
+}
+
+LateralCoupling LateralCoupling::load(std::ifstream& is) {
+    LateralCoupling lc;
+    is.read(reinterpret_cast<char*>(&lc.size), sizeof(lc.size));
+    is.read(reinterpret_cast<char*>(&lc.local_lr), sizeof(lc.local_lr));
+    lc.W_lateral = Tensor::load(is);
+    return lc;
+}
+
+} // namespace fet
+
