@@ -88,3 +88,75 @@ float compute_free_energy(const Tensor& mu, const Tensor& target, const std::str
         }
         return n > 0 ? static_cast<float>(sum / static_cast<double>(n)) : 0.0f;
     } else if (energy_fn_name == "kld") {
+        return kl_divergence_batchmean(mu, target);
+    }
+    throw std::invalid_argument("Unknown free energy function: " + energy_fn_name);
+}
+
+std::pair<float, StepErrorRecord> finalize_inference_step(
+    const Tensor& mu,
+    const Tensor& target,
+    const Tensor& error,
+    int t,
+    const std::string& layer_type,
+    const std::string& energy_fn_name
+) {
+    float energy = compute_free_energy(mu, target, energy_fn_name);
+    StepErrorRecord rec{t, layer_type, error.mean()};
+    return {energy, rec};
+}
+
+EmbedStepResult step_embed(
+    int /*t*/,
+    int /*T*/,
+    const Tensor& target,
+    EmbeddingParams& params,
+    const std::vector<int>& input_ids,
+    const std::vector<int>& position_ids,
+    int B,
+    int S,
+    float local_lr,
+    bool requires_update,
+    const RMSNormParams* layer_norm
+) {
+    int vocab_size = params.word_weight.shape[0];
+    int max_pos = params.pos_weight.shape[0];
+    int D = params.word_weight.shape[1];
+
+    Tensor mu_word({B, S, D});
+    Tensor mu_pos({B, S, D});
+
+    for (int i = 0; i < B * S; ++i) {
+        int wid = std::clamp(input_ids[i], 0, vocab_size - 1);
+        int pid = std::clamp(position_ids[i], 0, max_pos - 1);
+        const float* w_row = &params.word_weight.data[wid * D];
+        const float* p_row = &params.pos_weight.data[pid * D];
+        std::copy(w_row, w_row + D, &mu_word.data[i * D]);
+        std::copy(p_row, p_row + D, &mu_pos.data[i * D]);
+    }
+
+    Tensor mu = mu_word + mu_pos;
+    Tensor mu_norm = layer_norm ? layer_norm->forward(mu) : mu;
+    Tensor error = target - mu_norm;
+
+    if (requires_update) {
+        for (int i = 0; i < B * S; ++i) {
+            int wid = std::clamp(input_ids[i], 0, vocab_size - 1);
+            int pid = std::clamp(position_ids[i], 0, max_pos - 1);
+            float* w_row = &params.word_weight.data[wid * D];
+            float* p_row = &params.pos_weight.data[pid * D];
+            const float* e_row = &error.data[i * D];
+            for (int d = 0; d < D; ++d) {
+                float delta = std::clamp(local_lr * e_row[d], -0.01f, 0.01f);
+                w_row[d] += delta;
+                p_row[d] += delta;
+            }
+        }
+    }
+
+    return {std::move(mu), std::move(mu_word), std::move(mu_pos), std::move(error)};
+}
+
+LinearStepResult step_linear(
+    int /*t*/,
+    int /*T*/,
