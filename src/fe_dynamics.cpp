@@ -160,3 +160,75 @@ EmbedStepResult step_embed(
 LinearStepResult step_linear(
     int /*t*/,
     int /*T*/,
+    const Tensor& target,
+    Tensor x,
+    LinearParams& layer,
+    LateralCoupling* lateral_conn,
+    const std::string& layer_type,
+    float local_lr,
+    float clamp_value,
+    bool update_bias,
+    bool requires_update,
+    const Tensor* td_err,
+    const RMSNormParams* layer_norm
+) {
+    Tensor x_input;
+    if (layer_norm && layer_type == "fc1") {
+        x_input = layer_norm->forward(x);
+    } else if (layer_type == "fc2") {
+        x_input = gelu(x);
+    } else {
+        x_input = x;
+    }
+
+    Tensor mu = layer.forward(x_input);
+
+    if (layer_type == "fc1") {
+        mu = gelu(mu);
+    } else if (layer_norm && (layer_type == "linear_attn" || layer_type == "fc2")) {
+        mu = layer_norm->forward(mu);
+    }
+
+    Tensor bu_err = (layer_type == "linear_output") ? (target - softmax_last(mu)) : (target - mu);
+
+    // Project bottom-up error through weights: bu_err @ W -> [B, S, in_dim]
+    Tensor error_proj = matmul_3d_2d_no_trans(bu_err, layer.weight);
+    Tensor error = td_err ? (error_proj - *td_err) : error_proj;
+
+    if (lateral_conn) {
+        Tensor delta_x = lateral_conn->forward(x, error);
+        x.add_scaled_(delta_x, local_lr);
+        if (requires_update) {
+            lateral_conn->update_weights(x);
+        }
+    } else {
+        x.add_scaled_(error, local_lr);
+    }
+
+    float c = std::abs(clamp_value);
+    x.clamp_(-c, c);
+
+    if (requires_update) {
+        int B = bu_err.shape[0], S = bu_err.shape[1], V = bu_err.shape[2];
+        int H = x_input.shape[2];
+        int M = B * S;
+
+        // delta_W[v, h] = local_lr * sum_{b,s} bu_err[b,s,v] * x_input[b,s,h]
+        #pragma omp parallel for collapse(2) schedule(static) if(V * H > 1024)
+        for (int v = 0; v < V; ++v) {
+            for (int h = 0; h < H; ++h) {
+                float acc = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    acc += bu_err.data[m * V + v] * x_input.data[m * H + h];
+                }
+                float dw = std::clamp(local_lr * acc, -0.01f, 0.01f);
+                layer.weight.data[v * H + h] += dw;
+            }
+        }
+
+        if (layer.has_bias && update_bias) {
+            for (int v = 0; v < V; ++v) {
+                float sum_b = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    sum_b += bu_err.data[m * V + v];
+                }
