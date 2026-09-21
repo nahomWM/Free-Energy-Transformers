@@ -304,3 +304,58 @@ AttnStepResult step_attention(
     } else {
         x.add_scaled_(error, local_lr);
     }
+
+    float c = std::abs(clamp_value);
+    x.clamp_(-c, c);
+
+    if (requires_update) {
+        Tensor K_upd = slice_seq_tail_4d(K_heads, S);
+        Tensor V_upd = slice_seq_tail_4d(V_heads, S);
+        float inv_bs = 1.0f / static_cast<float>(B * S);
+
+        for (int h = 0; h < num_heads; ++h) {
+            int start_row = h * head_dim;
+            #pragma omp parallel for collapse(2) schedule(static) if(head_dim * n_embed > 1024)
+            for (int d = 0; d < head_dim; ++d) {
+                for (int e = 0; e < n_embed; ++e) {
+                    float acc_q = 0.0f, acc_k = 0.0f, acc_v = 0.0f;
+                    for (int b = 0; b < B; ++b) {
+                        for (int s = 0; s < S; ++s) {
+                            float xv = x_norm.data[(b * S + s) * n_embed + e];
+                            size_t qkv_idx = ((b * num_heads + h) * S + s) * head_dim + d;
+                            acc_q += Q_heads.data[qkv_idx] * xv;
+                            acc_k += K_upd.data[qkv_idx] * xv;
+                            acc_v += V_upd.data[qkv_idx] * xv;
+                        }
+                    }
+                    int row = start_row + d;
+                    q_proj.weight.data[row * n_embed + e] += std::clamp(local_lr * acc_q * inv_bs, -c, c);
+                    k_proj.weight.data[row * n_embed + e] += std::clamp(local_lr * acc_k * inv_bs, -c, c);
+                    v_proj.weight.data[row * n_embed + e] += std::clamp(local_lr * acc_v * inv_bs, -c, c);
+                }
+            }
+            if (update_bias) {
+                for (int d = 0; d < head_dim; ++d) {
+                    float sum_q = 0.0f, sum_k = 0.0f, sum_v = 0.0f;
+                    for (int b = 0; b < B; ++b) {
+                        for (int s = 0; s < S; ++s) {
+                            size_t qkv_idx = ((b * num_heads + h) * S + s) * head_dim + d;
+                            sum_q += Q_heads.data[qkv_idx];
+                            sum_k += K_upd.data[qkv_idx];
+                            sum_v += V_upd.data[qkv_idx];
+                        }
+                    }
+                    int row = start_row + d;
+                    if (q_proj.has_bias) q_proj.bias.data[row] += std::clamp(local_lr * sum_q * inv_bs * inv_bs, -c, c);
+                    if (k_proj.has_bias) k_proj.bias.data[row] += std::clamp(local_lr * sum_k * inv_bs * inv_bs, -c, c);
+                    if (v_proj.has_bias) v_proj.bias.data[row] += std::clamp(local_lr * sum_v * inv_bs * inv_bs, -c, c);
+                }
+            }
+        }
+    }
+
+    return {std::move(x), std::move(mu), std::move(bu_err), std::move(new_kv_cache)};
+}
+
+} // namespace fet
+
