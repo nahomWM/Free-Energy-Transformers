@@ -232,3 +232,75 @@ LinearStepResult step_linear(
                 for (int m = 0; m < M; ++m) {
                     sum_b += bu_err.data[m * V + v];
                 }
+                float db = std::clamp(local_lr * (sum_b / static_cast<float>(M)), -0.01f, 0.01f);
+                layer.bias.data[v] += db;
+            }
+        }
+    }
+
+    return {std::move(x), std::move(mu), std::move(bu_err)};
+}
+
+AttnStepResult step_attention(
+    int /*t*/,
+    int /*T*/,
+    const Tensor& target,
+    Tensor x,
+    LateralCoupling* lateral_conn,
+    LinearParams& q_proj,
+    LinearParams& k_proj,
+    LinearParams& v_proj,
+    float local_lr,
+    float clamp_value,
+    bool update_bias,
+    bool requires_update,
+    int num_heads,
+    int n_embed,
+    const Tensor* td_err,
+    const RMSNormParams* layer_norm,
+    const std::optional<std::pair<Tensor, Tensor>>& kv_cache,
+    bool use_cache
+) {
+    Tensor x_norm = layer_norm ? layer_norm->forward(x) : x;
+    int B = target.shape[0], S = target.shape[1], D = target.shape[2];
+    int head_dim = n_embed / num_heads;
+
+    Tensor Q = q_proj.forward(x_norm);
+    Tensor K, V;
+
+    if (use_cache && kv_cache.has_value()) {
+        Tensor K_new = k_proj.forward(x_norm);
+        Tensor V_new = v_proj.forward(x_norm);
+        K = concat_seq_3d(kv_cache->first, K_new);
+        V = concat_seq_3d(kv_cache->second, V_new);
+    } else {
+        K = k_proj.forward(x_norm);
+        V = v_proj.forward(x_norm);
+    }
+
+    std::optional<std::pair<Tensor, Tensor>> new_kv_cache;
+    if (use_cache) {
+        new_kv_cache = std::make_pair(K, V);
+    }
+
+    int KV_S = K.shape[1];
+    // Reshape to [B, S, num_heads, head_dim] -> transpose to [B, num_heads, S, head_dim]
+    Tensor Q_heads = transpose_12_4d(Q.view({B, S, num_heads, head_dim}));
+    Tensor K_heads = transpose_12_4d(K.view({B, KV_S, num_heads, head_dim}));
+    Tensor V_heads = transpose_12_4d(V.view({B, KV_S, num_heads, head_dim}));
+
+    Tensor mu_heads = causal_scaled_dot_product_attention(Q_heads, K_heads, V_heads);
+    Tensor mu = transpose_12_4d(mu_heads).view({B, S, D});
+
+    Tensor bu_err = target - mu;
+    Tensor error = td_err ? (bu_err - *td_err) : bu_err;
+
+    if (lateral_conn) {
+        Tensor delta_x = lateral_conn->forward(x, error);
+        x.add_scaled_(delta_x, local_lr);
+        if (requires_update) {
+            lateral_conn->update_weights(x);
+        }
+    } else {
+        x.add_scaled_(error, local_lr);
+    }
