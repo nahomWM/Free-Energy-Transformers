@@ -59,3 +59,64 @@ AttentionModule AttentionModule::load(std::ifstream& is) {
 }
 
 FeedForwardModule::FeedForwardModule(const FEConfig& cfg, std::mt19937& rng)
+    : fc1(cfg.n_embed, 4 * cfg.n_embed, rng),
+      fc2(4 * cfg.n_embed, cfg.n_embed, rng),
+      fe_layer1(cfg.inference_steps, cfg.local_lr, cfg.update_bias, cfg.internal_energy_fn),
+      fe_layer2(cfg.inference_steps, cfg.local_lr, cfg.update_bias, cfg.internal_energy_fn) {}
+
+void FeedForwardModule::save(std::ofstream& os) const {
+    fc1.save(os);
+    fc2.save(os);
+    fe_layer1.save(os);
+    fe_layer2.save(os);
+}
+
+FeedForwardModule FeedForwardModule::load(std::ifstream& is) {
+    FeedForwardModule m;
+    m.fc1 = LinearParams::load(is);
+    m.fc2 = LinearParams::load(is);
+    m.fe_layer1 = FELayer::load(is);
+    m.fe_layer2 = FELayer::load(is);
+    return m;
+}
+
+TransformerStage::TransformerStage(const FEConfig& cfg, std::mt19937& rng)
+    : ln1(cfg.n_embed),
+      attn(cfg, rng),
+      ln2(cfg.n_embed),
+      mlp(cfg, rng) {}
+
+void TransformerStage::save(std::ofstream& os) const {
+    ln1.save(os);
+    attn.save(os);
+    ln2.save(os);
+    mlp.save(os);
+}
+
+TransformerStage TransformerStage::load(std::ifstream& is) {
+    TransformerStage s;
+    s.ln1 = RMSNormParams::load(is);
+    s.attn = AttentionModule::load(is);
+    s.ln2 = RMSNormParams::load(is);
+    s.mlp = FeedForwardModule::load(is);
+    return s;
+}
+
+ProjectionHead::ProjectionHead(const FEConfig& cfg, std::mt19937& rng)
+    : output(cfg.n_embed, cfg.vocab_size, rng),
+      fe_layer(cfg.inference_steps, cfg.local_lr, cfg.update_bias, cfg.output_energy_fn) {}
+
+void ProjectionHead::save(std::ofstream& os) const {
+    output.save(os);
+    fe_layer.save(os);
+}
+
+ProjectionHead ProjectionHead::load(std::ifstream& is) {
+    ProjectionHead p;
+    p.output = LinearParams::load(is);
+    p.fe_layer = FELayer::load(is);
+    return p;
+}
+
+} // namespace fet
+
