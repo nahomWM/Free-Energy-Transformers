@@ -152,3 +152,73 @@ Tensor FETransformer::forward(
                 ? blocks[idx + 1].attn.fe_qkv.get_x("attn")
                 : output.fe_layer.get_x("linear_output");
 
+            const RMSNormParams* ln2_ptr = (idx < static_cast<int>(blocks.size()) - 1) ? &block.ln2 : nullptr;
+            const Tensor* td_mlp1 = (t > 0) ? block.mlp.fe_layer1.get_td_err("fc1") : nullptr;
+
+            block.mlp.fe_layer2.forward_linear(
+                *next_target, "fc2", t, requires_update,
+                td_mlp1, block.mlp.fc2, ln2_ptr
+            );
+
+            const Tensor* td_attn_op = (t > 0) ? block.attn.fe_output.get_td_err("linear_attn") : nullptr;
+            block.mlp.fe_layer1.forward_linear(
+                *block.mlp.fe_layer2.get_x("fc2"), "fc1", t, requires_update,
+                td_attn_op, block.mlp.fc1, &block.ln1
+            );
+
+            const Tensor* td_embed = nullptr;
+            if (t > 0) {
+                td_embed = (idx == 0)
+                    ? embedding.fe_layer.get_td_err("embed")
+                    : blocks[idx - 1].mlp.fe_layer2.get_td_err("fc2");
+            }
+            const Tensor* td_attn_qkv = (t > 0) ? block.attn.fe_qkv.get_td_err("attn") : nullptr;
+
+            block.attn.fe_output.forward_linear(
+                *block.mlp.fe_layer1.get_x("fc1"), "linear_attn", t, requires_update,
+                td_attn_qkv, block.attn.output, &block.ln1
+            );
+
+            block.attn.fe_qkv.forward_attn(
+                *block.attn.fe_output.get_x("linear_attn"), t, requires_update,
+                td_embed, block.attn.q, block.attn.k, block.attn.v,
+                &block.ln2, use_kv_cache ? block.attn.kv_cache : std::nullopt, use_kv_cache
+            );
+
+            if (use_kv_cache && t == config.inference_steps - 1) {
+                block.attn.kv_cache = block.attn.fe_qkv.last_kv_cache;
+            }
+        }
+
+        // Embedding layer
+        const Tensor* embed_target = blocks.empty()
+            ? output.fe_layer.get_x("linear_output")
+            : blocks[0].attn.fe_qkv.get_x("attn");
+        const RMSNormParams* embed_ln = blocks.empty() ? nullptr : &blocks.back().ln2;
+
+        embedding.fe_layer.forward_embed(
+            *embed_target, t, requires_update, embedding.params,
+            clamped_in, position_ids, B, S, embed_ln
+        );
+    }
+
+    const Tensor* logits = output.fe_layer.get_mu("linear_output");
+    return *logits;
+}
+
+float FETransformer::compute_batch_energy() const {
+    std::vector<float> internal_energies;
+    auto collect = [&](const FELayer& fl) {
+        float e = fl.get_energy();
+        if (!std::isnan(e)) internal_energies.push_back(e);
+    };
+
+    collect(embedding.fe_layer);
+    for (const auto& b : blocks) {
+        collect(b.attn.fe_qkv);
+        collect(b.attn.fe_output);
+        collect(b.mlp.fe_layer1);
+        collect(b.mlp.fe_layer2);
+    }
+
+    float out_e = output.fe_layer.get_energy();
