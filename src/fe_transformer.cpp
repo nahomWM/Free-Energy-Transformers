@@ -222,3 +222,60 @@ float FETransformer::compute_batch_energy() const {
     }
 
     float out_e = output.fe_layer.get_energy();
+    bool out_is_kld = (output.fe_layer.energy_fn_name == "kld");
+    if (!out_is_kld && !std::isnan(out_e)) {
+        internal_energies.push_back(out_e);
+    }
+
+    float avg_internal = internal_energies.empty()
+        ? 0.0f
+        : std::accumulate(internal_energies.begin(), internal_energies.end(), 0.0f) /
+              static_cast<float>(internal_energies.size());
+
+    if (out_is_kld && !std::isnan(out_e)) {
+        return config.combined_internal_weight * avg_internal + config.combined_output_weight * out_e;
+    }
+    return avg_internal;
+}
+
+void FETransformer::save_checkpoint(const std::string& path) const {
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    std::ofstream os(path, std::ios::binary);
+    if (!os.is_open()) {
+        throw std::runtime_error("Failed to open checkpoint for writing: " + path);
+    }
+    const uint32_t magic = 0x46455431; // "FET1"
+    os.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    int32_t nb = static_cast<int32_t>(blocks.size());
+    os.write(reinterpret_cast<const char*>(&nb), sizeof(nb));
+    embedding.save(os);
+    for (const auto& b : blocks) b.save(os);
+    output.save(os);
+}
+
+FETransformer FETransformer::load_checkpoint(const std::string& path, const FEConfig& cfg) {
+    std::ifstream is(path, std::ios::binary);
+    if (!is.is_open()) {
+        throw std::runtime_error("Failed to open checkpoint for reading: " + path);
+    }
+    uint32_t magic = 0;
+    is.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    if (magic != 0x46455431) {
+        throw std::runtime_error("Invalid checkpoint magic header in: " + path);
+    }
+    int32_t nb = 0;
+    is.read(reinterpret_cast<char*>(&nb), sizeof(nb));
+
+    FETransformer model(cfg);
+    model.embedding = EmbeddingModule::load(is);
+    model.blocks.clear();
+    model.blocks.reserve(nb);
+    for (int32_t i = 0; i < nb; ++i) {
+        model.blocks.push_back(TransformerStage::load(is));
+    }
+    model.output = ProjectionHead::load(is);
+    return model;
+}
+
+} // namespace fet
+
