@@ -82,3 +82,73 @@ void FETransformer::set_learning_rate(float lr) {
     }
     output.fe_layer.set_learning_rate(lr);
 }
+
+void FETransformer::clear_kv_caches() {
+    for (auto& b : blocks) {
+        b.attn.clear_kv_cache();
+    }
+}
+
+Tensor FETransformer::forward(
+    const std::vector<int>& target_ids,
+    const std::vector<int>& input_ids,
+    int B,
+    int S,
+    bool requires_update,
+    bool use_kv_cache
+) {
+    // Clear previous energies and errors
+    embedding.fe_layer.clear_energy();
+    embedding.fe_layer.clear_errors();
+    for (auto& b : blocks) {
+        b.attn.fe_qkv.clear_energy();
+        b.attn.fe_qkv.clear_errors();
+        b.attn.fe_output.clear_energy();
+        b.attn.fe_output.clear_errors();
+        b.mlp.fe_layer1.clear_energy();
+        b.mlp.fe_layer1.clear_errors();
+        b.mlp.fe_layer2.clear_energy();
+        b.mlp.fe_layer2.clear_errors();
+    }
+    output.fe_layer.clear_energy();
+    output.fe_layer.clear_errors();
+
+    std::vector<int> clamped_in = input_ids;
+    std::vector<int> clamped_tgt = target_ids;
+    for (int& v : clamped_in) v = std::clamp(v, 0, config.vocab_size - 1);
+    for (int& v : clamped_tgt) v = std::clamp(v, 0, config.vocab_size - 1);
+
+    Tensor target_logits = ids_to_one_hot(clamped_tgt, B, S, config.vocab_size);
+    std::vector<int> position_ids(B * S);
+    for (int b = 0; b < B; ++b) {
+        for (int s = 0; s < S; ++s) {
+            position_ids[b * S + s] = s;
+        }
+    }
+
+    // Initialize all Free-Energy layers
+    embedding.fe_layer.init_embed(embedding.params, clamped_in, position_ids, B, S);
+    for (auto& b : blocks) {
+        b.attn.fe_qkv.init_attn(B, S, config.n_embed, config.n_embed, rng_);
+        b.attn.fe_output.init_linear(B, S, "linear_attn", config.n_embed, rng_);
+        b.mlp.fe_layer1.init_linear(B, S, "fc1", config.n_embed, rng_);
+        b.mlp.fe_layer2.init_linear(B, S, "fc2", 4 * config.n_embed, rng_);
+    }
+    output.fe_layer.init_linear(B, S, "linear_output", config.n_embed, rng_);
+
+    // Iterative variational free-energy minimization
+    for (int t = 0; t < config.inference_steps; ++t) {
+        // Output layer
+        const Tensor* td_mlp2 = (t > 0 && !blocks.empty()) ? blocks.back().mlp.fe_layer2.get_td_err("fc2") : nullptr;
+        output.fe_layer.forward_linear(
+            target_logits, "linear_output", t, requires_update,
+            td_mlp2, output.output, nullptr
+        );
+
+        // Transformer blocks in reverse order
+        for (int idx = static_cast<int>(blocks.size()) - 1; idx >= 0; --idx) {
+            auto& block = blocks[idx];
+            const Tensor* next_target = (idx < static_cast<int>(blocks.size()) - 1)
+                ? blocks[idx + 1].attn.fe_qkv.get_x("attn")
+                : output.fe_layer.get_x("linear_output");
+
