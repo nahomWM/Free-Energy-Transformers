@@ -192,3 +192,89 @@ int cmd_train(int epochs_override, int max_batches) {
 
     model.save_checkpoint("checkpoints/final_model.bin");
     std::cout << "[INFO] Saved checkpoint to checkpoints/final_model.bin\n";
+    return 0;
+}
+
+int cmd_eval(int max_batches) {
+    FEConfig cfg = load_best_config();
+    FETransformer model = FETransformer::load_checkpoint("checkpoints/final_model.bin", cfg);
+    TokenDataset test_ds("data/encoded/test.bin", cfg.block_size);
+    auto test_batches = test_ds.make_batches(cfg.batch_size, false, false);
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto [avg_e, avg_ppl] = evaluate_dataset(model, test_batches, max_batches, true);
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+    std::cout << "[EVAL] Avg Free Energy: " << std::fixed << std::setprecision(4) << avg_e
+              << " | Avg Perplexity: " << avg_ppl
+              << " | Elapsed: " << std::setprecision(2) << elapsed << "s\n";
+    return 0;
+}
+
+int cmd_generate(const std::string& prompt, int max_tokens, float temperature) {
+    FEConfig cfg = load_best_config();
+    FETransformer model = FETransformer::load_checkpoint("checkpoints/final_model.bin", cfg);
+    BPETokenizer tok = BPETokenizer::load("data/tokenizer.bin");
+
+    std::vector<int> ids = prompt.empty() ? std::vector<int>{0} : tok.encode(prompt);
+    if (ids.empty()) ids.push_back(0);
+
+    model.clear_kv_caches();
+    std::mt19937 rng(cfg.seed);
+
+    for (int step = 0; step < max_tokens; ++step) {
+        int start = std::max(0, static_cast<int>(ids.size()) - cfg.block_size);
+        std::vector<int> ctx(ids.begin() + start, ids.end());
+        int S = static_cast<int>(ctx.size());
+
+        Tensor logits = model.forward(ctx, ctx, 1, S, /*requires_update=*/false, /*use_kv_cache=*/false);
+        int V = cfg.vocab_size;
+        Tensor last_logits({1, V});
+        const float* src = &logits.data[(S - 1) * V];
+        for (int v = 0; v < V; ++v) last_logits.data[v] = src[v] / temperature;
+        Tensor probs = softmax_last(last_logits);
+
+        std::discrete_distribution<int> dist(probs.data.begin(), probs.data.end());
+        int next_id = dist(rng);
+        ids.push_back(next_id);
+        if (next_id < static_cast<int>(tok.id_to_token.size()) && tok.id_to_token[next_id] == "[EOS]") {
+            break;
+        }
+    }
+
+    std::cout << "[GENERATED]: " << tok.decode(ids, true) << "\n";
+    return 0;
+}
+
+int cmd_benchmark(const std::string& mode) {
+    FEConfig cfg = load_best_config();
+    cfg.batch_size = 2;
+    cfg.block_size = 32;
+    std::vector<int> dummy_in(cfg.batch_size * cfg.block_size, 1);
+    std::vector<int> dummy_tgt(cfg.batch_size * cfg.block_size, 2);
+
+    std::cout << "[BENCHMARK] Mode=" << mode << " (1 warmup + 5 timed runs)\n";
+    if (mode == "steps" || mode == "all") {
+        for (int T : {1, 2, 4, 6}) {
+            FEConfig c = cfg;
+            c.inference_steps = T;
+            FETransformer m(c);
+            // Warmup
+            m.forward(dummy_tgt, dummy_in, c.batch_size, c.block_size, true, false);
+            std::vector<double> times_ms;
+            float last_e = 0.0f;
+            for (int r = 0; r < 5; ++r) {
+                FETransformer mr(c);
+                auto t0 = std::chrono::steady_clock::now();
+                mr.forward(dummy_tgt, dummy_in, c.batch_size, c.block_size, true, false);
+                auto t1 = std::chrono::steady_clock::now();
+                times_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                last_e = mr.compute_batch_energy();
+            }
+            double mean = std::accumulate(times_ms.begin(), times_ms.end(), 0.0) / times_ms.size();
+            double var = 0.0;
+            for (double v : times_ms) var += (v - mean) * (v - mean);
+            double std_ms = std::sqrt(var / times_ms.size());
+            std::cout << "  T=" << T << " | Mean=" << std::fixed << std::setprecision(2) << mean
+                      << " ms | Std=" << std_ms << " ms | Free Energy=" << std::setprecision(4) << last_e << "\n";
