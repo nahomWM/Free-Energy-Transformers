@@ -365,3 +365,68 @@ int cmd_tune(int n_trials, int max_batches) {
              << "combined_output_weight: " << best_cfg.combined_output_weight << "\n"
              << "alpha: " << best_cfg.alpha << "\n";
     std::cout << "[TUNE] Saved best configuration to tuning/tuning_results.txt\n";
+    return 0;
+}
+
+void print_usage() {
+    std::cout << "Free-Energy Transformers (FET) CLI\n"
+              << "Usage:\n"
+              << "  fet prepare   [--data_dir DIR] [--vocab_size N]\n"
+              << "  fet train     [--epochs N] [--max_batches N]\n"
+              << "  fet eval      [--max_batches N]\n"
+              << "  fet generate  [--prompt TEXT] [--max_tokens N] [--temperature F]\n"
+              << "  fet benchmark [--mode steps|blocks|all]\n"
+              << "  fet tune      [--trials N] [--max_batches N]\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+
+    std::string cmd = argv[1];
+    std::string data_dir = "data/tiny_shakespear";
+    int vocab_size = 1024;
+    int epochs = -1;
+    int max_batches = -1;
+    std::string prompt;
+    int max_tokens = 50;
+    float temperature = 0.8f;
+    std::string bench_mode = "all";
+    int trials = 5;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto next_val = [&](const std::string& flag) -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("Missing value for " + flag);
+            return argv[++i];
+        };
+        if (arg == "--data_dir") data_dir = next_val(arg);
+        else if (arg == "--vocab_size") vocab_size = std::stoi(next_val(arg));
+        else if (arg == "--epochs") epochs = std::stoi(next_val(arg));
+        else if (arg == "--max_batches") max_batches = std::stoi(next_val(arg));
+        else if (arg == "--prompt") prompt = next_val(arg);
+        else if (arg == "--max_tokens") max_tokens = std::stoi(next_val(arg));
+        else if (arg == "--temperature") temperature = std::stof(next_val(arg));
+        else if (arg == "--mode") bench_mode = next_val(arg);
+        else if (arg == "--trials") trials = std::stoi(next_val(arg));
+    }
+
+    try {
+        if (cmd == "prepare") return cmd_prepare(data_dir, vocab_size);
+        if (cmd == "train") return cmd_train(epochs, max_batches);
+        if (cmd == "eval") return cmd_eval(max_batches);
+        if (cmd == "generate") return cmd_generate(prompt, max_tokens, temperature);
+        if (cmd == "benchmark") return cmd_benchmark(bench_mode);
+        if (cmd == "tune") return cmd_tune(trials, max_batches > 0 ? max_batches : 5);
+        print_usage();
+        return 1;
+    } catch (const std::exception& ex) {
+        std::cerr << "[ERROR] " << ex.what() << "\n";
+        return 1;
+    }
+}
+
