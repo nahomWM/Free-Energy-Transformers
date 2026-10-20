@@ -278,3 +278,90 @@ int cmd_benchmark(const std::string& mode) {
             double std_ms = std::sqrt(var / times_ms.size());
             std::cout << "  T=" << T << " | Mean=" << std::fixed << std::setprecision(2) << mean
                       << " ms | Std=" << std_ms << " ms | Free Energy=" << std::setprecision(4) << last_e << "\n";
+        }
+    }
+    if (mode == "blocks" || mode == "all") {
+        for (int nb : {1, 2, 3, 4}) {
+            FEConfig c = cfg;
+            c.n_blocks = nb;
+            FETransformer m(c);
+            auto t0 = std::chrono::steady_clock::now();
+            m.forward(dummy_tgt, dummy_in, c.batch_size, c.block_size, true, false);
+            auto t1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::cout << "  n_blocks=" << nb << " | Time=" << std::fixed << std::setprecision(2) << ms
+                      << " ms | Free Energy=" << std::setprecision(4) << m.compute_batch_energy() << "\n";
+        }
+    }
+    return 0;
+}
+
+int cmd_tune(int n_trials, int max_batches) {
+    std::filesystem::create_directories("tuning");
+    TokenDataset train_ds("data/encoded/train.bin", 64);
+    TokenDataset valid_ds("data/encoded/valid.bin", 64);
+
+    std::mt19937 rng(42);
+    std::ofstream trials_out("tuning/tuning_trials.txt");
+
+    float best_score = std::numeric_limits<float>::infinity();
+    FEConfig best_cfg;
+
+    for (int trial = 0; trial < n_trials; ++trial) {
+        FEConfig cfg;
+        cfg.block_size = 64;
+        cfg.n_embed = (trial % 2 == 0) ? 128 : 160;
+        cfg.num_heads = (cfg.n_embed == 128) ? 8 : 10;
+        cfg.n_blocks = 2 + (trial % 2);
+        cfg.inference_steps = 2 + (trial % 3);
+        std::uniform_real_distribution<float> lr_dist(1e-4f, 5e-3f);
+        cfg.peak_lr = lr_dist(rng);
+        cfg.local_lr = cfg.peak_lr * 0.1f;
+
+        FETransformer model(cfg);
+        auto train_batches = train_ds.make_batches(cfg.batch_size, true, true, 42 + trial);
+        int limit = std::min(max_batches, static_cast<int>(train_batches.size()));
+        for (int b = 0; b < limit; ++b) {
+            model.forward(train_batches[b].target_ids, train_batches[b].input_ids,
+                          train_batches[b].batch_size, train_batches[b].seq_len, true, false);
+        }
+
+        auto val_batches = valid_ds.make_batches(cfg.batch_size, false, false);
+        auto [val_e, val_ppl] = evaluate_dataset(model, val_batches, std::max(1, max_batches / 2), false);
+        float score = val_e + 0.001f * val_ppl;
+
+        trials_out << "Trial " << trial << ": n_embed=" << cfg.n_embed << " n_blocks=" << cfg.n_blocks
+                   << " T=" << cfg.inference_steps << " lr=" << cfg.peak_lr
+                   << " -> Energy=" << val_e << " PPL=" << val_ppl << " Score=" << score << "\n";
+        std::cout << "[TUNE] Trial " << (trial + 1) << "/" << n_trials
+                  << " | Energy=" << val_e << " | PPL=" << val_ppl << "\n";
+
+        if (score < best_score) {
+            best_score = score;
+            best_cfg = cfg;
+        }
+    }
+
+    std::ofstream best_out("tuning/tuning_results.txt");
+    best_out << "FREE-ENERGY OPTIMIZATION RESULTS\n"
+             << "================================\n"
+             << "Best combined score: " << best_score << "\n\n"
+             << "vocab_size: " << best_cfg.vocab_size << "\n"
+             << "block_size: " << best_cfg.block_size << "\n"
+             << "lr: " << best_cfg.local_lr << "\n"
+             << "peak_learning_rate: " << best_cfg.peak_lr << "\n"
+             << "warmup_steps: " << best_cfg.warmup_steps << "\n"
+             << "n_embed: " << best_cfg.n_embed << "\n"
+             << "dropout: " << best_cfg.dropout << "\n"
+             << "T: " << best_cfg.inference_steps << "\n"
+             << "update_bias: " << (best_cfg.update_bias ? "True" : "False") << "\n"
+             << "num_heads: " << best_cfg.num_heads << "\n"
+             << "n_blocks: " << best_cfg.n_blocks << "\n"
+             << "batch_size: " << best_cfg.batch_size << "\n"
+             << "num_epochs: " << best_cfg.num_epochs << "\n"
+             << "internal_energy_fn_name: " << best_cfg.internal_energy_fn << "\n"
+             << "output_energy_fn_name: " << best_cfg.output_energy_fn << "\n"
+             << "combined_internal_weight: " << best_cfg.combined_internal_weight << "\n"
+             << "combined_output_weight: " << best_cfg.combined_output_weight << "\n"
+             << "alpha: " << best_cfg.alpha << "\n";
+    std::cout << "[TUNE] Saved best configuration to tuning/tuning_results.txt\n";
