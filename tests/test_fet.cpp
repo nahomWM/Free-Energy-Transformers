@@ -59,3 +59,29 @@ void test_fe_transformer_forward_and_checkpoint() {
 
     FETransformer model(cfg);
     std::vector<int> in_ids(2 * 8, 1);
+    std::vector<int> tgt_ids(2 * 8, 3);
+
+    Tensor logits = model.forward(tgt_ids, in_ids, 2, 8, true, false);
+    assert(logits.shape[0] == 2 && logits.shape[1] == 8 && logits.shape[2] == 32);
+
+    float energy = model.compute_batch_energy();
+    assert(std::isfinite(energy) && energy >= 0.0f);
+
+    std::string ckpt = "/tmp/test_fet_ckpt.bin";
+    model.save_checkpoint(ckpt);
+    FETransformer loaded = FETransformer::load_checkpoint(ckpt, cfg);
+    Tensor logits2 = loaded.forward(tgt_ids, in_ids, 2, 8, false, false);
+    assert(logits2.shape == logits.shape);
+    std::filesystem::remove(ckpt);
+    std::cout << "[PASS] test_fe_transformer_forward_and_checkpoint\n";
+}
+
+void test_bpe_tokenizer() {
+    std::string tmp_txt = "/tmp/test_fet_corpus.txt";
+    {
+        std::ofstream os(tmp_txt);
+        os << "hello world hello free energy transformer free energy\n";
+    }
+    BPETokenizer tok;
+    tok.train(tmp_txt, 32, {"[UNK]", "[PAD]"});
+    auto ids = tok.encode("hello free energy");
