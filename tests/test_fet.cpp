@@ -85,3 +85,19 @@ void test_bpe_tokenizer() {
     BPETokenizer tok;
     tok.train(tmp_txt, 32, {"[UNK]", "[PAD]"});
     auto ids = tok.encode("hello free energy");
+    assert(!ids.empty());
+    std::string decoded = tok.decode(ids, true);
+    assert(!decoded.empty());
+    std::filesystem::remove(tmp_txt);
+    std::cout << "[PASS] test_bpe_tokenizer\n";
+}
+
+int main() {
+    test_tensor_ops();
+    test_lateral_coupling();
+    test_fe_transformer_forward_and_checkpoint();
+    test_bpe_tokenizer();
+    std::cout << "All unit tests passed!\n";
+    return 0;
+}
+
