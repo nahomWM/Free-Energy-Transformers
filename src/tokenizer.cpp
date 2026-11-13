@@ -150,3 +150,156 @@ void BPETokenizer::train(
             }
 
             // Merge (a, b) -> merged in this word
+            std::vector<std::string> next_syms;
+            next_syms.reserve(entry.syms.size());
+            for (size_t i = 0; i < entry.syms.size(); ++i) {
+                if (i + 1 < entry.syms.size() && entry.syms[i] == a && entry.syms[i + 1] == b) {
+                    next_syms.push_back(merged);
+                    ++i;
+                } else {
+                    next_syms.push_back(entry.syms[i]);
+                }
+            }
+            entry.syms = std::move(next_syms);
+
+            // Increment all new pairs in this word
+            for (size_t i = 0; i + 1 < entry.syms.size(); ++i) {
+                std::string new_k = pair_key(entry.syms[i], entry.syms[i + 1]);
+                pair_counts[new_k] += entry.freq;
+                pair_strs.try_emplace(new_k, entry.syms[i], entry.syms[i + 1]);
+                pair_to_words[new_k].insert(wi);
+                touched_keys.insert(new_k);
+            }
+        }
+
+        pair_to_words.erase(top.key);
+        pair_counts[top.key] = 0;
+
+        for (const auto& tk : touched_keys) {
+            long long c = pair_counts[tk];
+            if (c > 0) heap.push({c, tk});
+        }
+    }
+}
+
+std::vector<std::string> BPETokenizer::bpe_word(const std::string& word) const {
+    if (word.empty()) return {};
+    std::vector<std::string> syms;
+    syms.reserve(word.size());
+    for (char c : word) syms.emplace_back(1, c);
+
+    while (syms.size() >= 2) {
+        int best_rank = std::numeric_limits<int>::max();
+        size_t best_idx = syms.size();
+        for (size_t i = 0; i + 1 < syms.size(); ++i) {
+            auto it = merge_rank.find(pair_key(syms[i], syms[i + 1]));
+            if (it != merge_rank.end() && it->second < best_rank) {
+                best_rank = it->second;
+                best_idx = i;
+            }
+        }
+        if (best_idx == syms.size()) break;
+
+        std::string merged = syms[best_idx] + syms[best_idx + 1];
+        std::vector<std::string> next_syms;
+        next_syms.reserve(syms.size() - 1);
+        for (size_t i = 0; i < syms.size(); ++i) {
+            if (i == best_idx) {
+                next_syms.push_back(merged);
+                ++i;
+            } else {
+                next_syms.push_back(syms[i]);
+            }
+        }
+        syms = std::move(next_syms);
+    }
+    return syms;
+}
+
+std::vector<int> BPETokenizer::encode(const std::string& text) const {
+    std::vector<int> ids;
+    for (const auto& w : split_whitespace(text)) {
+        for (const auto& sym : bpe_word(w)) {
+            auto it = token_to_id.find(sym);
+            ids.push_back(it != token_to_id.end() ? it->second : unk_id);
+        }
+    }
+    return ids;
+}
+
+std::string BPETokenizer::decode(const std::vector<int>& ids, bool skip_special_tokens) const {
+    std::string out;
+    for (int id : ids) {
+        if (id < 0 || id >= static_cast<int>(id_to_token.size())) continue;
+        const std::string& tok = id_to_token[id];
+        if (skip_special_tokens && (tok == "[UNK]" || tok == "[CLS]" || tok == "[SEP]" || tok == "[PAD]" || tok == "[MASK]")) {
+            continue;
+        }
+        if (tok == "[EOS]") break;
+        if (!out.empty()) out += ' ';
+        out += tok;
+    }
+    return out;
+}
+
+void BPETokenizer::save(const std::string& path) const {
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    std::ofstream os(path, std::ios::binary);
+    if (!os.is_open()) {
+        throw std::runtime_error("Cannot save tokenizer to: " + path);
+    }
+    uint32_t vocab_n = static_cast<uint32_t>(id_to_token.size());
+    os.write(reinterpret_cast<const char*>(&vocab_n), sizeof(vocab_n));
+    for (const auto& tok : id_to_token) {
+        uint32_t len = static_cast<uint32_t>(tok.size());
+        os.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        os.write(tok.data(), len);
+    }
+    uint32_t merge_n = static_cast<uint32_t>(merges.size());
+    os.write(reinterpret_cast<const char*>(&merge_n), sizeof(merge_n));
+    for (const auto& [a, b] : merges) {
+        uint32_t la = static_cast<uint32_t>(a.size());
+        uint32_t lb = static_cast<uint32_t>(b.size());
+        os.write(reinterpret_cast<const char*>(&la), sizeof(la));
+        os.write(a.data(), la);
+        os.write(reinterpret_cast<const char*>(&lb), sizeof(lb));
+        os.write(b.data(), lb);
+    }
+}
+
+BPETokenizer BPETokenizer::load(const std::string& path) {
+    std::ifstream is(path, std::ios::binary);
+    if (!is.is_open()) {
+        throw std::runtime_error("Cannot load tokenizer from: " + path);
+    }
+    BPETokenizer tok;
+    uint32_t vocab_n = 0;
+    is.read(reinterpret_cast<char*>(&vocab_n), sizeof(vocab_n));
+    tok.id_to_token.resize(vocab_n);
+    for (uint32_t i = 0; i < vocab_n; ++i) {
+        uint32_t len = 0;
+        is.read(reinterpret_cast<char*>(&len), sizeof(len));
+        tok.id_to_token[i].resize(len);
+        is.read(tok.id_to_token[i].data(), len);
+        tok.token_to_id[tok.id_to_token[i]] = static_cast<int>(i);
+    }
+    tok.unk_id = tok.token_to_id.count("[UNK]") ? tok.token_to_id["[UNK]"] : 0;
+
+    uint32_t merge_n = 0;
+    is.read(reinterpret_cast<char*>(&merge_n), sizeof(merge_n));
+    tok.merges.reserve(merge_n);
+    for (uint32_t i = 0; i < merge_n; ++i) {
+        uint32_t la = 0, lb = 0;
+        is.read(reinterpret_cast<char*>(&la), sizeof(la));
+        std::string a(la, '\0');
+        is.read(a.data(), la);
+        is.read(reinterpret_cast<char*>(&lb), sizeof(lb));
+        std::string b(lb, '\0');
+        is.read(b.data(), lb);
+        tok.merge_rank[pair_key(a, b)] = static_cast<int>(i);
+        tok.merges.emplace_back(std::move(a), std::move(b));
+    }
+    return tok;
+}
+
+} // namespace fet
